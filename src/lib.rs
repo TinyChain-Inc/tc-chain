@@ -1,17 +1,14 @@
-//! A PUT/DELETE recovery log for transactional collection subjects.
+//! Durable history for transactional collection mutations and replacements.
 #![forbid(unsafe_code)]
 
 mod public;
 mod storage;
 mod sync;
 
-pub use storage::{ChainFile, ChainFileType, MutationRecord};
+pub use storage::{CapturedCollection, ChainFile, ChainFileType, MutationRecord, StoredValue};
 
 /// Native declaration path for the implemented Chain variant.
 pub const SYNC_CHAIN: pathlink::PathLabel = pathlink::path_label(&["state", "chain", "sync"]);
-
-/// Caller-configured pending work preserving the protocol transaction identity.
-pub type TxnTaskQueue<T> = txn_lock::queue::task::TaskQueue<tc_ir::TxnId, T>;
 
 pub use sync::SyncChain;
 
