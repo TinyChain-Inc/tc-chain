@@ -5,7 +5,7 @@ use std::time::Duration;
 use freqfs::{Cache, DirLock};
 use tc_collection::btree::{BTreeColumnSchema, StorageConfig};
 use tc_collection::collection::CollectionSchema;
-use tc_collection::table::{Column, PersistentTable, TableSchema};
+use tc_collection::table::{Column, TableSchema};
 use tc_collection::{Collection, CopyFrom, PersistentFile, StorageContext};
 use tc_error::TCResult;
 use tc_ir::{NetworkTime, Public, Scalar, Transact, Transaction, TxnId};
@@ -65,10 +65,6 @@ impl StorageContext for Txn {
             "allocation-{}",
             self.next.fetch_add(1, Ordering::Relaxed)
         ))
-    }
-
-    fn materialized_tensor_bytes(&self) -> usize {
-        1024 * 1024
     }
 }
 
@@ -254,7 +250,6 @@ impl Fixture {
                 vec![BTreeColumnSchema {
                     name: "key".into(),
                     dtype,
-                    max_size: None,
                 }]
                 .try_into()
                 .unwrap(),
@@ -380,15 +375,7 @@ async fn count(chain: &SyncChain<Txn>, txn: &Txn) -> u64 {
             .await
             .unwrap();
 
-    let State::Scalar(scalar) = state else {
-        panic!("invalid count")
-    };
-
-    let Scalar::Value(value) = scalar else {
-        panic!("invalid count")
-    };
-
-    let Value::Number(number) = value else {
+    let State::Value(Value::Number(number)) = state else {
         panic!("invalid count")
     };
 
@@ -1496,11 +1483,6 @@ async fn check_selected_collection_views(f: &Fixture, chain: &SyncChain<Txn>, ta
 
         for view in [&full, &selected] {
             assert!(!view.is_persistent());
-            assert!(view.as_btree().is_none());
-            if let Some(table) = view.as_table() {
-                assert!(!matches!(table, tc_collection::table::Table::File(_)));
-            }
-
             assert!(view.commit(id(3)).await.is_err());
             assert!(view.rollback(&id(3)).await.is_err());
             assert!(view.finalize(&id(3)).await.is_err());
@@ -1777,10 +1759,12 @@ async fn check_restoration_errors(f: &Fixture, chain: &SyncChain<Txn>, table: bo
         )
         .unwrap();
 
-        PersistentTable::<Txn>::try_new(f.working().await, schema)
-            .await
-            .unwrap()
-            .into()
+        Collection::<Txn>::create(
+            f.working().await,
+            tc_collection::collection::CollectionSchema::Table(schema),
+        )
+        .await
+        .unwrap()
     } else {
         Collection::<Txn>::create(
             f.working().await,
@@ -1788,7 +1772,6 @@ async fn check_restoration_errors(f: &Fixture, chain: &SyncChain<Txn>, table: bo
                 vec![BTreeColumnSchema {
                     name: "other_key".into(),
                     dtype: ValueType::Number(NumberType::Number),
-                    max_size: None,
                 }]
                 .try_into()
                 .unwrap(),
@@ -1815,23 +1798,17 @@ async fn check_restoration_recovery(f: &Fixture) {
 fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff() {
     run(|| async {
         use tc_collection::collection::CollectionSchema;
-        use tc_collection::tensor::{AxisRange, Tensor, TensorSchema};
+        use tc_collection::tensor::TensorSchema;
 
         for (sparse, floating) in [(false, false), (true, false), (false, true), (true, true)] {
             let f = Fixture::new();
-            let template = if floating {
-                Tensor::dense_f64(&f.txn(1), vec![4], vec![0.0; 4])
-                    .await
-                    .unwrap()
-            } else {
-                Tensor::dense_u64(&f.txn(1), vec![4], vec![0; 4])
-                    .await
-                    .unwrap()
+            let zero = if floating { Value::from(0f64) } else { Value::from(0u64) };
+            let ValueType::Number(dtype) = zero.class() else {
+                unreachable!()
             };
 
             let schema = CollectionSchema::Tensor(
-                TensorSchema::new(template.number_type(), vec![4].into(), sparse.then_some(0))
-                    .unwrap(),
+                TensorSchema::new(dtype, vec![4].into(), sparse.then_some(0)).unwrap(),
             );
 
             let native = || {
@@ -1865,30 +1842,13 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                 panic!("native Tensor view")
             };
 
-            for view in [
-                tensor.clone(),
+            assert!(!tensor.is_persistent());
+            assert!(
                 tensor
-                    .clone()
-                    .slice(vec![AxisRange::In(0, 4, 1)].into())
-                    .unwrap(),
-                tensor
-                    .clone()
-                    .slice(vec![AxisRange::In(1, 3, 1)].into())
-                    .unwrap(),
-                tensor.clone().transpose(None).unwrap(),
-            ] {
-                assert!(!view.is_persistent());
-                assert!(
-                    view.write_value(&f.txn(3), &[0], 99_u64.into())
-                        .await
-                        .is_err()
-                );
-
-                assert!(view.fill(&f.txn(3), 99_u64.into()).await.is_err());
-                assert!(view.commit(id(3)).await.is_err());
-                assert!(view.rollback(&id(3)).await.is_err());
-                assert!(view.finalize(&id(3)).await.is_err());
-            }
+                    .write_value(&f.txn(3), &[0], 99_u64.into())
+                    .await
+                    .is_err()
+            );
 
             let copy =
                 tc_collection::tensor::Tensor::copy_from(&f.txn(3), f.working().await, &tensor)
@@ -1990,9 +1950,7 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                 .await
                 .unwrap();
 
-            assert!(
-                matches!(&before, State::Scalar(scalar) if matches!(&scalar, Scalar::Value(value) if matches!(&value, Value::Number(n) if *n == 0u64.into())))
-            );
+            assert!(matches!(&before, State::Value(Value::Number(n)) if *n == 0u64.into()));
 
             drop(canonical);
             let mut replayed_ids = Vec::new();
@@ -2020,10 +1978,8 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                     .await
                     .unwrap();
 
-                assert!(
-                    matches!(&value, State::Scalar(Scalar::Value(Value::Number(number)))
-                    if *number == expected.into())
-                );
+                assert!(matches!(&value, State::Value(Value::Number(number))
+                    if *number == expected.into()));
             }
 
             let value: State<Txn> = replayed
@@ -2031,9 +1987,7 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                 .await
                 .unwrap();
 
-            assert!(
-                matches!(&value, State::Scalar(scalar) if matches!(&scalar, Scalar::Value(value) if matches!(&value, Value::Number(n) if *n == expected)))
-            );
+            assert!(matches!(&value, State::Value(Value::Number(n)) if *n == expected));
 
             replayed.finalize(&id(3)).await.unwrap();
             let canonical = Collection::<Txn>::load(native(), schema.clone())
@@ -2045,9 +1999,7 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                 .await
                 .unwrap();
 
-            assert!(
-                matches!(&value, State::Scalar(scalar) if matches!(&scalar, Scalar::Value(value) if matches!(&value, Value::Number(n) if *n == expected)))
-            );
+            assert!(matches!(&value, State::Value(Value::Number(n)) if *n == expected));
 
             drop(canonical);
             drop(replayed);

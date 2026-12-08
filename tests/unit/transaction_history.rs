@@ -110,7 +110,7 @@ async fn capture_materializes_directly_into_transaction_storage() {
     let source = f.source(false).await;
     let workspace_entries = f.txn.root.read().await.len();
     let store = store(&f.log, f.values.clone());
-    let (record, accepted) = store.capture_collection(&f.txn(2), source).await.unwrap();
+    let (record, accepted) = store.capture_collection(&f.txn(2), &source).await.unwrap();
     assert_eq!(f.txn.root.read().await.len(), workspace_entries);
     let transaction = f
         .values
@@ -263,7 +263,7 @@ async fn missing_corrupt_and_misbound_captures_fail_recovery() {
         let source = f.source(false).await;
         let store = store(&f.log, f.values.clone());
         let (record, captured) = store
-            .capture_collection(&f.txn(if fault == 2 { 3 } else { 2 }), source)
+            .capture_collection(&f.txn(if fault == 2 { 3 } else { 2 }), &source)
             .await
             .unwrap();
 

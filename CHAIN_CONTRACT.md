@@ -176,7 +176,8 @@ capture required for replay or an observed corrupt, conflicting, or unverifiable
 storage is strictly loaded, never recreated. Recovery retains accepted history
 and reconstructs mutating decision receipts without pending-task capacity.
 
-`restore_from(&txn, &snapshot)` records a captured collection reference and
+`restore_from(&txn, &source)` uses `CopyFrom` to persist an independent capture
+of the transaction-visible source. It records the capture reference and
 delegates native transactional restoration. Kind and semantic schema must match.
 It adds no public restoration route or network fetching.
 Returned native views reject mutations and cannot drive the source's lifecycle.

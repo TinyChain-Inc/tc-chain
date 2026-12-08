@@ -231,14 +231,10 @@ impl<Txn: StorageContext + 'static, FE: ChainFileType> SyncChain<Txn, FE> {
 }
 
 impl<Txn: StorageContext + 'static, FE: Send + Sync> SyncChain<Txn, FE> {
-    /// Record and stage a native replacement using a caller-supplied snapshot.
-    pub async fn restore_from(&self, txn: &Txn, snapshot: &Collection<Txn>) -> TCResult<()> {
+    /// Record an independent capture of the source and stage it as a replacement.
+    pub async fn restore_from(&self, txn: &Txn, source: &Collection<Txn>) -> TCResult<()> {
         let mut task = self.inner.queue.start(txn.id()).await?;
-        let (reference, captured) = self
-            .inner
-            .store
-            .capture_collection(txn, snapshot.clone())
-            .await?;
+        let (reference, captured) = self.inner.store.capture_collection(txn, source).await?;
 
         task.record_bounded(
             MutationRecord::Restore(reference),

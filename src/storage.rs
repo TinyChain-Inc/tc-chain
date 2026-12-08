@@ -489,9 +489,8 @@ impl<Txn: StorageContext + 'static, FE: Send + Sync> Store<Txn, FE> {
         S: CollectionState<Txn = Txn> + TryCastInto<Collection<Txn>>,
     {
         if value.can_cast_into() {
-            let (stored, accepted) = self
-                .capture_collection(txn, value.opt_cast_into().expect("collection value"))
-                .await?;
+            let source = value.opt_cast_into().expect("collection value");
+            let (stored, accepted) = self.capture_collection(txn, &source).await?;
 
             Ok((StoredValue::Collection(stored), S::from(accepted)))
         } else {
@@ -504,7 +503,7 @@ impl<Txn: StorageContext + 'static, FE: Send + Sync> Store<Txn, FE> {
     pub async fn capture_collection(
         &self,
         txn: &Txn,
-        source: Collection<Txn>,
+        source: &Collection<Txn>,
     ) -> TCResult<(CapturedCollection, Collection<Txn>)> {
         let transaction = self
             .values
@@ -513,7 +512,7 @@ impl<Txn: StorageContext + 'static, FE: Send + Sync> Store<Txn, FE> {
             .get_or_create_dir(txn.id().to_string())?;
 
         let (id, dir) = transaction.write().await.create_dir_unique()?;
-        let accepted = Collection::copy_from(txn, dir, &source).await?;
+        let accepted = Collection::copy_from(txn, dir, source).await?;
         let hash = accepted.hash_native_capture(txn.id()).await?;
         let (class, schema) = accepted.schema()?.into();
         Ok((
