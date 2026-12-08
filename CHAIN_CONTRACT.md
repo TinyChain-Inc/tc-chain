@@ -112,7 +112,7 @@ read-only behavior is not implemented.
 
 The caller supplies a positive per-transaction mutation capacity. Each Chain
 constructs its own bounded queue.
-The queue owns pending records, admission, live transaction decisions, and WAL
+The queue owns pending writes, admission, live transaction decisions, and WAL
 admission/lifecycle exclusion; immutable transaction files own durable history.
 Queue decision receipts are not a second durable history: publication alone does
 not prove completion of subject commit. Historical replay initializes receipts
@@ -144,8 +144,9 @@ selected mutation executes. Completion restores `Active`; unfinished drop marks
 
 Commit synchronizes the transaction's captures, durably publishes its immutable
 `<full-txn-id>.chain_block` file, delegates Collection's durable commit, then
-acknowledges. The file retains the original ID and ordered records. It never
-rewrites another transaction's history. Existing publication conflicts fail rather
+acknowledges. The file retains the original ID and either the ordered mutation
+records or a replacement capture. It never rewrites another transaction's
+history. Existing publication conflicts fail rather
 than overwrite. Read-only and duplicate commits publish no files. Publication
 followed by failed or cancelled subject commit requires reopening, never inferred
 rollback. Armed lifecycle interruption makes every live clone unusable.
@@ -165,9 +166,9 @@ delegated WAL and capture roots, and a fresh queue. It publishes
 Recovery validates each transaction file before invoking Collection's recovery
 operation. Only missing native decisions request an original-ID replay capability
 and verify/load their captures before mutation. Filenames must be canonical full
-transaction IDs and agree with their payloads; records are nonempty and captures
-resolve only within their original transaction. Replay orders parsed transaction
-IDs, never filename strings.
+transaction IDs and agree with their payloads. Ordinary mutation batches are
+nonempty. Captures resolve only within their original transaction. Replay orders
+parsed transaction IDs.
 
 Files at or below a durably published frontier are obsolete cleanup residue;
 they are removed after successful recovery without decoding or replay. Capture
@@ -176,10 +177,14 @@ capture required for replay or an observed corrupt, conflicting, or unverifiable
 storage is strictly loaded, never recreated. Recovery retains accepted history
 and reconstructs mutating decision receipts without pending-task capacity.
 
-`restore_from(&txn, &source)` uses `CopyFrom` to persist an independent capture
-of the transaction-visible source. It records the capture reference and
-delegates native transactional restoration. Kind and semantic schema must match.
-It adds no public restoration route or network fetching.
+Trusted callers stage a whole-collection replacement with
+`replace_from(&txn, &source)`. Chain admits it as the only write to that Chain in
+the transaction. A second replacement or a mixture with PUT/DELETE returns
+`Conflict` before capture or mutation. The same transaction can write to other
+Chains. Chain uses `CopyFrom` to persist an independent capture of the
+transaction-visible source and delegates to Collection's native `Restore`.
+Kind and semantic schema must match. Replica synchronization owns fetching and
+verification of the seed snapshot.
 Returned native views reject mutations and cannot drive the source's lifecycle.
 Replay and canonical finalization remain internal applications of accepted
 history; they do not create another application mutation path.
@@ -187,12 +192,13 @@ history; they do not create another application mutation path.
 The caller owns persistent subject storage, durable WAL storage, and transaction
 allocation contexts. Chain delegates cache, file-handle, and disk-reserve admission
 to storage. It adds no transaction-count, mutation-count, or retained-byte quota.
-The format-neutral `ChainFile` codec distinguishes two data alternatives:
-`("frontier", finalized_cutoff)` in
-`committed.chain_block`, and `("transaction", original_id, ordered_records)` in
-`<full-txn-id>.chain_block`.
+The format-neutral `ChainFile` codec stores `("frontier", finalized_cutoff)` in
+`committed.chain_block`. A `<full-txn-id>.chain_block` file contains either
+`("transaction", original_id, ordered_records)` for PUT/DELETE or
+`("replacement", original_id, capture)` for a whole-collection replacement.
 PUT encodes `("put", path, key, stored_value)`, DELETE encodes
-`("delete", path, key)`, and restoration encodes `("restore", capture)`.
+`("delete", path, key)`. Before upgrading, finalize any retained transactions
+containing the previous `("restore", capture)` mutation record.
 Stored values are `("scalar", scalar)` or `("collection", capture)`; a capture
 contains `(capture_id, collection_class_path, native_schema, capture_digest)`.
 Null is ordinary scalar data. Native schema conversion belongs to Collection;

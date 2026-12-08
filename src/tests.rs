@@ -691,7 +691,7 @@ fn stalled_handlers_do_not_exclude_earlier_decisions() {
                 };
 
                 let workspace = native.write().await;
-                let mut mutation = Box::pin(chain.restore_from(&txn, &source));
+                let mut mutation = Box::pin(chain.replace_from(&txn, &source));
                 assert!(
                     tokio::time::timeout(Duration::from_millis(20), &mut mutation)
                         .await
@@ -1692,8 +1692,8 @@ fn native_restoration_is_transactional_and_recoverable() {
             // one poll frame. Native calls still run on ordinary worker stacks.
             let snapshot = Box::pin(stage_restoration(&f, &chain, table)).await;
             Box::pin(check_restoration_errors(&f, &chain, table)).await;
-            chain.restore_from(&f.txn(7), &snapshot).await.unwrap();
-            chain.commit(id(7)).await.unwrap();
+            chain.replace_from(&f.txn(7), &snapshot).await.unwrap();
+            chain.publish_before_subject_commit(id(7)).await;
             drop(chain);
             Box::pin(check_restoration_recovery(&f)).await;
         }
@@ -1724,7 +1724,7 @@ async fn stage_restoration(f: &Fixture, chain: &SyncChain<Txn>, table: bool) -> 
 
     snapshot.commit(id(3)).await.unwrap();
 
-    chain.restore_from(&f.txn(4), &snapshot).await.unwrap();
+    chain.replace_from(&f.txn(4), &snapshot).await.unwrap();
     assert_eq!(count(chain, &f.txn(4)).await, 2);
     assert_eq!(count(chain, &f.txn(3)).await, 1);
 
@@ -1736,7 +1736,7 @@ async fn stage_restoration(f: &Fixture, chain: &SyncChain<Txn>, table: bool) -> 
 async fn check_restoration_errors(f: &Fixture, chain: &SyncChain<Txn>, table: bool) {
     assert!(
         chain
-            .restore_from(&f.txn(5), &f.source(!table).await)
+            .replace_from(&f.txn(5), &f.source(!table).await)
             .await
             .is_err()
     );
@@ -1781,7 +1781,7 @@ async fn check_restoration_errors(f: &Fixture, chain: &SyncChain<Txn>, table: bo
         .unwrap()
     };
 
-    assert!(chain.restore_from(&f.txn(6), &mismatched).await.is_err());
+    assert!(chain.replace_from(&f.txn(6), &mismatched).await.is_err());
     chain.rollback(&id(6)).await.unwrap();
 }
 
@@ -1802,7 +1802,11 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
 
         for (sparse, floating) in [(false, false), (true, false), (false, true), (true, true)] {
             let f = Fixture::new();
-            let zero = if floating { Value::from(0f64) } else { Value::from(0u64) };
+            let zero = if floating {
+                Value::from(0f64)
+            } else {
+                Value::from(0u64)
+            };
             let ValueType::Number(dtype) = zero.class() else {
                 unreachable!()
             };

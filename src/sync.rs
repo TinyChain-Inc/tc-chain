@@ -1,16 +1,51 @@
 use std::sync::Arc;
 
 use freqfs::DirLock;
+use get_size::GetSize;
 use pathlink::PathBuf;
 use safecast::TryCastInto;
 use tc_collection::{Collection, CollectionState, Restore, StorageContext};
 use tc_error::{TCError, TCResult};
 use tc_ir::{IntoView, Public, Scalar, Sha256Hash, Transact, TxnId};
-use txn_lock::queue::task::TaskQueue;
+use txn_lock::queue::task::{Task, TaskQueue};
 
-use crate::storage::{self, ChainFile, ChainFileType, MutationRecord, Store};
+use crate::storage::{self, CapturedCollection, ChainFile, ChainFileType, MutationRecord, Store};
 
-fn pending(capacity: usize) -> TCResult<TaskQueue<TxnId, MutationRecord>> {
+enum PendingWrite {
+    Mutation(MutationRecord),
+    Replacement(Arc<CapturedCollection>),
+}
+
+impl GetSize for PendingWrite {
+    fn get_heap_size(&self) -> usize {
+        match self {
+            Self::Mutation(record) => record.get_heap_size(),
+            Self::Replacement(capture) => capture.get_heap_size(),
+        }
+    }
+}
+
+fn transaction_file(id: TxnId, writes: Vec<PendingWrite>) -> Option<ChainFile> {
+    match writes.as_slice() {
+        [] => None,
+        [PendingWrite::Replacement(capture)] => Some(ChainFile::Replacement {
+            id,
+            capture: Arc::clone(capture),
+        }),
+        _ => {
+            let records = writes.into_iter().map(|write| match write {
+                PendingWrite::Mutation(record) => record,
+                PendingWrite::Replacement(_) => unreachable!("exclusive replacement admission"),
+            });
+            Some(ChainFile::Transaction {
+                id,
+                records: Arc::new(records.collect()),
+            })
+        }
+    }
+}
+
+fn pending(capacity: usize) -> TCResult<TaskQueue<TxnId, PendingWrite>> {
     if capacity == 0 {
         return Err(TCError::bad_request(
             "Chain mutation capacity must be positive",
@@ -23,7 +58,7 @@ fn pending(capacity: usize) -> TCResult<TaskQueue<TxnId, MutationRecord>> {
 pub(crate) struct Inner<Txn: StorageContext, FE> {
     pub(crate) subject: Collection<Txn>,
     store: Store<Txn, FE>,
-    queue: TaskQueue<TxnId, MutationRecord>,
+    queue: TaskQueue<TxnId, PendingWrite>,
     // Immutable admission configuration, computed where the file composition is
     // known. Native routing need not know how the host persists that composition.
     record_capacity: usize,
@@ -48,7 +83,7 @@ impl<Txn: StorageContext + 'static, FE: ChainFileType> SyncChain<Txn, FE> {
     async fn new(
         subject: Collection<Txn>,
         store: Store<Txn, FE>,
-        queue: TaskQueue<TxnId, MutationRecord>,
+        queue: TaskQueue<TxnId, PendingWrite>,
     ) -> Self {
         let record_capacity = store
             .root
@@ -155,7 +190,11 @@ impl<Txn: StorageContext + 'static, FE: ChainFileType> SyncChain<Txn, FE> {
             // Release the WAL guard before native storage or capability acquisition.
             // Replay independently retains the immutable payload after releasing
             // its WAL guard. Clone only the selected record when invocation consumes it.
-            let records = { file.read::<ChainFile>().await?.records(id)?.clone() };
+            let history = {
+                let file = file.read::<ChainFile>().await?;
+                file.check_transaction(id)?;
+                (*file).clone()
+            };
             self.inner
                 .subject
                 .recover(id, || async {
@@ -166,35 +205,33 @@ impl<Txn: StorageContext + 'static, FE: ChainFileType> SyncChain<Txn, FE> {
                         ));
                     }
 
-                    for record in records.iter().cloned() {
-                        match record {
-                            MutationRecord::Restore(value) => {
-                                let snapshot =
-                                    self.inner.store.resolve_collection(id, &value).await?;
-
-                                self.inner.subject.restore(&txn, &snapshot).await?;
-                            }
-                            MutationRecord::Put(path, key, value) => {
-                                self.inner
-                                    .subject
-                                    .put(
-                                        &txn,
-                                        &path,
-                                        key,
-                                        self.inner.store.resolve::<S>(id, *value).await?,
-                                    )
-                                    .await?
-                            }
-                            MutationRecord::Delete(path, key) => {
-                                <Collection<Txn> as Public<S>>::delete(
-                                    &self.inner.subject,
-                                    &txn,
-                                    &path,
-                                    key,
-                                )
-                                .await?
+                    match history {
+                        ChainFile::Replacement { capture, .. } => {
+                            let snapshot =
+                                self.inner.store.resolve_collection(id, &capture).await?;
+                            self.inner.subject.restore(&txn, &snapshot).await?;
+                        }
+                        ChainFile::Transaction { records, .. } => {
+                            for record in records.iter().cloned() {
+                                match record {
+                                    MutationRecord::Put(path, key, value) => {
+                                        let value =
+                                            self.inner.store.resolve::<S>(id, *value).await?;
+                                        self.inner.subject.put(&txn, &path, key, value).await?;
+                                    }
+                                    MutationRecord::Delete(path, key) => {
+                                        <Collection<Txn> as Public<S>>::delete(
+                                            &self.inner.subject,
+                                            &txn,
+                                            &path,
+                                            key,
+                                        )
+                                        .await?;
+                                    }
+                                }
                             }
                         }
+                        ChainFile::Frontier { .. } => unreachable!("validated transaction file"),
                     }
 
                     Ok(())
@@ -231,13 +268,13 @@ impl<Txn: StorageContext + 'static, FE: ChainFileType> SyncChain<Txn, FE> {
 }
 
 impl<Txn: StorageContext + 'static, FE: Send + Sync> SyncChain<Txn, FE> {
-    /// Record an independent capture of the source and stage it as a replacement.
-    pub async fn restore_from(&self, txn: &Txn, source: &Collection<Txn>) -> TCResult<()> {
-        let mut task = self.inner.queue.start(txn.id()).await?;
+    /// Stage an independent capture as this Chain's only write in the transaction.
+    pub async fn replace_from(&self, txn: &Txn, source: &Collection<Txn>) -> TCResult<()> {
+        let mut task = self.inner.queue.start_if(txn.id(), <[_]>::is_empty).await?;
         let (reference, captured) = self.inner.store.capture_collection(txn, source).await?;
 
         task.record_bounded(
-            MutationRecord::Restore(reference),
+            PendingWrite::Replacement(Arc::new(reference)),
             self.inner.record_capacity,
         )?;
 
@@ -268,11 +305,11 @@ impl<Txn: StorageContext + 'static, FE: Send + Sync> SyncChain<Txn, FE> {
         F: FnOnce(S) -> Fut + Send,
         Fut: std::future::Future<Output = TCResult<()>> + Send,
     {
-        let mut task = self.inner.queue.start(txn.id()).await?;
+        let mut task = self.start_mutation(txn.id()).await?;
 
         let (value, accepted) = self.inner.store.capture(txn, value).await?;
         task.record_bounded(
-            MutationRecord::Put(path, key, Box::new(value)),
+            PendingWrite::Mutation(MutationRecord::Put(path, key, Box::new(value))),
             self.inner.record_capacity,
         )?;
 
@@ -293,14 +330,24 @@ impl<Txn: StorageContext + 'static, FE: Send + Sync> SyncChain<Txn, FE> {
         F: FnOnce() -> Fut + Send,
         Fut: std::future::Future<Output = TCResult<()>> + Send,
     {
-        let mut task = self.inner.queue.start(txn.id()).await?;
+        let mut task = self.start_mutation(txn.id()).await?;
         task.record_bounded(
-            MutationRecord::Delete(path, key),
+            PendingWrite::Mutation(MutationRecord::Delete(path, key)),
             self.inner.record_capacity,
         )?;
 
         selected().await?;
         task.complete().map_err(Into::into)
+    }
+
+    async fn start_mutation(&self, id: TxnId) -> TCResult<Task<'_, TxnId, PendingWrite>> {
+        self.inner
+            .queue
+            .start_if(id, |prior| {
+                !matches!(prior.first(), Some(PendingWrite::Replacement(_)))
+            })
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -318,13 +365,12 @@ impl<Txn: StorageContext + 'static, FE: Send + Sync> IntoView for SyncChain<Txn,
 impl<Txn: StorageContext + 'static, FE: ChainFileType> Transact for SyncChain<Txn, FE> {
     async fn commit(&self, id: TxnId) -> TCResult<()> {
         let mut operation = self.inner.queue.operation().await?;
-        let Some(records) = operation.commit(&id)? else {
+        let Some(writes) = operation.commit(&id)? else {
             return Ok(());
         };
 
-        if !records.is_empty() {
-            self.inner.store.sync_captures(&records).await?;
-            self.inner.store.publish_transaction(id, records).await?;
+        if let Some(history) = transaction_file(id, writes) {
+            self.inner.store.publish_transaction(history).await?;
         }
 
         self.inner.subject.commit(id).await?;

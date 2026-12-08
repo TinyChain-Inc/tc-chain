@@ -1,4 +1,4 @@
-//! A PUT/DELETE recovery log for transactional collection subjects.
+//! Durable history for transactional collection mutations and replacements.
 #![forbid(unsafe_code)]
 
 mod public;

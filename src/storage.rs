@@ -190,10 +190,9 @@ async fn end<A: de::SeqAccess>(seq: &mut A) -> Result<(), A::Error> {
     Ok(())
 }
 
-/// A persisted request, never a second invocation interface.
+/// A persisted PUT or DELETE request.
 #[derive(Clone)]
 pub enum MutationRecord {
-    Restore(CapturedCollection),
     // Keep PUT payloads out of every retained record's inline allocation.
     Put(PathBuf, Scalar, Box<StoredValue>),
     Delete(PathBuf, Scalar),
@@ -202,7 +201,6 @@ pub enum MutationRecord {
 impl<'en> en::ToStream<'en> for MutationRecord {
     fn to_stream<E: en::Encoder<'en>>(&'en self, encoder: E) -> Result<E::Ok, E::Error> {
         match self {
-            Self::Restore(value) => ("restore", value).into_stream(encoder),
             Self::Put(path, key, value) => ("put", path, key, value).into_stream(encoder),
             Self::Delete(path, key) => ("delete", path, key).into_stream(encoder),
         }
@@ -212,7 +210,6 @@ impl<'en> en::ToStream<'en> for MutationRecord {
 impl<'en> en::IntoStream<'en> for MutationRecord {
     fn into_stream<E: en::Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {
         match self {
-            Self::Restore(value) => ("restore", value).into_stream(encoder),
             Self::Put(path, key, value) => ("put", path, key, value).into_stream(encoder),
             Self::Delete(path, key) => ("delete", path, key).into_stream(encoder),
         }
@@ -238,7 +235,6 @@ impl de::FromStream for MutationRecord {
             ) -> Result<Self::Value, A::Error> {
                 let tag: String = required(&mut seq).await?;
                 let record = match tag.as_str() {
-                    "restore" => MutationRecord::Restore(required(&mut seq).await?),
                     "put" => MutationRecord::Put(
                         required(&mut seq).await?,
                         required(&mut seq).await?,
@@ -269,6 +265,10 @@ pub enum ChainFile {
         id: TxnId,
         records: Arc<Vec<MutationRecord>>,
     },
+    Replacement {
+        id: TxnId,
+        capture: Arc<CapturedCollection>,
+    },
 }
 
 impl Default for ChainFile {
@@ -285,6 +285,23 @@ impl ChainFile {
         }
     }
 
+    fn transaction_id(&self) -> TCResult<TxnId> {
+        match self {
+            Self::Transaction { id, records } if !records.is_empty() => Ok(*id),
+            Self::Replacement { id, .. } => Ok(*id),
+            _ => Err(TCError::bad_request("invalid Chain transaction file")),
+        }
+    }
+
+    pub(crate) fn check_transaction(&self, expected: TxnId) -> TCResult<()> {
+        if self.transaction_id()? == expected {
+            Ok(())
+        } else {
+            Err(TCError::bad_request("invalid Chain transaction file"))
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn records(&self, expected: TxnId) -> TCResult<&Arc<Vec<MutationRecord>>> {
         match self {
             Self::Transaction { id, records } if *id == expected && !records.is_empty() => {
@@ -300,6 +317,7 @@ impl<'en> en::ToStream<'en> for ChainFile {
         match self {
             Self::Frontier { finalized } => ("frontier", finalized).into_stream(encoder),
             Self::Transaction { id, records } => ("transaction", id, records).into_stream(encoder),
+            Self::Replacement { id, capture } => ("replacement", id, capture).into_stream(encoder),
         }
     }
 }
@@ -330,6 +348,10 @@ impl de::FromStream for ChainFile {
                         id: required(&mut seq).await?,
                         records: Arc::new(required(&mut seq).await?),
                     },
+                    "replacement" => ChainFile::Replacement {
+                        id: required(&mut seq).await?,
+                        capture: Arc::new(required(&mut seq).await?),
+                    },
                     _ => return Err(de::Error::custom("unsupported Chain file format")),
                 };
 
@@ -338,8 +360,8 @@ impl de::FromStream for ChainFile {
                     ChainFile::Frontier { .. } => {
                         value.frontier().map_err(de::Error::custom)?;
                     }
-                    ChainFile::Transaction { id, .. } => {
-                        value.records(*id).map_err(de::Error::custom)?;
+                    _ => {
+                        value.transaction_id().map_err(de::Error::custom)?;
                     }
                 }
 
@@ -369,7 +391,6 @@ impl get_size::GetSize for StoredValue {
 impl get_size::GetSize for MutationRecord {
     fn get_heap_size(&self) -> usize {
         match self {
-            Self::Restore(value) => value.get_heap_size(),
             Self::Put(path, key, value) => {
                 path.get_heap_size() + key.get_heap_size() + value.get_heap_size()
             }
@@ -383,6 +404,7 @@ impl get_size::GetSize for ChainFile {
         match self {
             Self::Frontier { .. } => 0,
             Self::Transaction { records, .. } => records.get_heap_size(),
+            Self::Replacement { capture, .. } => capture.get_heap_size(),
         }
     }
 }
@@ -447,7 +469,7 @@ impl FileLoad for ChainFile {
             value.frontier().map_err(invalid)?;
         } else {
             value
-                .records(transaction_id(name).map_err(invalid)?)
+                .check_transaction(transaction_id(name).map_err(invalid)?)
                 .map_err(invalid)?;
         }
 
@@ -567,22 +589,6 @@ impl<Txn: StorageContext + 'static, FE: Send + Sync> Store<Txn, FE> {
         Ok(collection)
     }
 
-    pub async fn sync_captures(&self, records: &[MutationRecord]) -> TCResult<()> {
-        // CopyFrom completed each capture's data and immediate parent barriers.
-        // Publish the enclosing transaction directory only when captures exist.
-        if records.iter().any(|record| match record {
-            MutationRecord::Restore(_) => true,
-            MutationRecord::Put(_, _, value) => {
-                matches!(value.as_ref(), StoredValue::Collection(_))
-            }
-            MutationRecord::Delete(_, _) => false,
-        }) {
-            self.values.sync_deleted().await?;
-        }
-
-        Ok(())
-    }
-
     pub async fn remove_captures(&self, id: TxnId) -> TCResult<()> {
         self.values.write().await.delete(&id.to_string()).await;
         self.values.sync_deleted().await?;
@@ -629,22 +635,27 @@ impl<Txn: StorageContext + 'static, FE: ChainFileType> Store<Txn, FE> {
             .collect()
     }
 
-    pub async fn publish_transaction(
-        &self,
-        id: TxnId,
-        records: Vec<MutationRecord>,
-    ) -> TCResult<()> {
+    pub async fn publish_transaction(&self, history: ChainFile) -> TCResult<()> {
+        let id = history.transaction_id()?;
+        let has_captures = match &history {
+            ChainFile::Replacement { .. } => true,
+            ChainFile::Transaction { records, .. } => records.iter().any(|record| {
+                matches!(record, MutationRecord::Put(_, _, value) if matches!(value.as_ref(), StoredValue::Collection(_)))
+            }),
+            ChainFile::Frontier { .. } => unreachable!("validated transaction file"),
+        };
+
+        // CopyFrom synchronized the captures themselves. Publish their enclosing
+        // directory before its reference in history can become durable.
+        if has_captures {
+            self.values.sync_deleted().await?;
+        }
+
         let file = self
             .root
             .write()
             .await
-            .create_file::<FE>(
-                transaction_name(id),
-                FE::from(ChainFile::Transaction {
-                    id,
-                    records: Arc::new(records),
-                }),
-            )
+            .create_file::<FE>(transaction_name(id), FE::from(history))
             .await?;
 
         file.sync_all().await?;

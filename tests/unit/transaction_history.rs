@@ -53,7 +53,7 @@ async fn capture_waits_without_blocking_the_commit_it_needs() {
             panic!("collection view")
         };
 
-        let mut capture = Box::pin(chain.restore_from(&txn, &source));
+        let mut capture = Box::pin(chain.replace_from(&txn, &source));
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut capture)
                 .await
@@ -86,13 +86,13 @@ async fn captures_are_independent_and_cleanup_is_live() {
         let f = Fixture::new();
         let chain = f.chain(table).await;
         let source = f.source(table).await;
-        chain.restore_from(&f.txn(2), &source).await.unwrap();
+        chain.replace_from(&f.txn(2), &source).await.unwrap();
         chain.commit(id(2)).await.unwrap();
-        chain.restore_from(&f.txn(3), &source).await.unwrap();
+        chain.replace_from(&f.txn(3), &source).await.unwrap();
         assert_eq!(f.values.read().await.len(), 2);
         chain.rollback(&id(3)).await.unwrap();
         assert_eq!(f.values.read().await.len(), 1);
-        chain.restore_from(&f.txn(4), &source).await.unwrap();
+        chain.replace_from(&f.txn(4), &source).await.unwrap();
         assert_eq!(f.values.read().await.len(), 2);
         chain.finalize(&id(3)).await.unwrap();
         assert_eq!(f.values.read().await.len(), 1);
@@ -134,33 +134,54 @@ async fn capture_materializes_directly_into_transaction_storage() {
 }
 
 #[tokio::test]
-async fn resources_in_one_transaction_have_independent_capture_storage() {
+async fn replacement_is_exclusive_per_chain() {
     let first = Fixture::new();
     let second = Fixture::new();
     let a = first.chain(false).await;
     let b = second.chain(false).await;
     let snapshot = first.source(false).await;
-    snapshot
-        .put(
-            &first.txn(1),
-            &["insert".parse().unwrap()],
+    insert(&a, &first.txn(3), false, 2).await.unwrap();
+    assert_eq!(
+        a.replace_from(&first.txn(3), &snapshot)
+            .await
+            .unwrap_err()
+            .code(),
+        tc_error::ErrorKind::Conflict
+    );
+    assert!(first.values.read().await.is_empty());
+
+    let snapshot = second.source(false).await;
+    b.replace_from(&second.txn(3), &snapshot).await.unwrap();
+    assert_eq!(
+        insert(&b, &second.txn(3), false, 2)
+            .await
+            .unwrap_err()
+            .code(),
+        tc_error::ErrorKind::Conflict
+    );
+    assert_eq!(
+        b.delete_recorded(
+            &second.txn(3),
+            pathlink::PathBuf::new(),
             Scalar::default(),
-            State::from(Value::Tuple(vec![9_u64.into()])),
+            || async { panic!("conflicting delete must not execute") }
         )
         .await
-        .unwrap();
-
-    snapshot.commit(id(1)).await.unwrap();
-    insert(&a, &first.txn(3), false, 2).await.unwrap();
-    a.restore_from(&first.txn(3), &snapshot).await.unwrap();
-    b.restore_from(&second.txn(3), &second.source(false).await)
-        .await
-        .unwrap();
+        .unwrap_err()
+        .code(),
+        tc_error::ErrorKind::Conflict
+    );
+    assert_eq!(
+        b.replace_from(&second.txn(3), &snapshot)
+            .await
+            .unwrap_err()
+            .code(),
+        tc_error::ErrorKind::Conflict
+    );
 
     a.commit(id(3)).await.unwrap();
     b.commit(id(3)).await.unwrap();
-    assert_eq!(read_records(&first.log, id(3)).await.unwrap().len(), 2);
-    assert_eq!(read_records(&second.log, id(3)).await.unwrap().len(), 1);
+    assert_eq!(read_records(&first.log, id(3)).await.unwrap().len(), 1);
     drop(a);
     drop(b);
     assert_eq!(
@@ -282,14 +303,17 @@ async fn missing_corrupt_and_misbound_captures_fail_recovery() {
             captured.finalize(&id(2)).await.unwrap();
         }
 
-        let records = vec![crate::MutationRecord::Restore(record)];
-        store.sync_captures(&records).await.unwrap();
+        store
+            .publish_transaction(ChainFile::Replacement {
+                id: id(2),
+                capture: Arc::new(record),
+            })
+            .await
+            .unwrap();
 
         if fault == 0 {
             store.remove_captures(id(2)).await.unwrap();
         }
-
-        store.publish_transaction(id(2), records).await.unwrap();
 
         drop(chain);
         let result = SyncChain::<Txn>::load::<State<_>, _, _, _, _>(
@@ -321,7 +345,7 @@ async fn interrupted_capture_is_reclaimed_after_successful_recovery() {
 
     let base = source_dir.read().await.get_dir("base").cloned().unwrap();
     let guard = base.write().await;
-    let mut capture = Box::pin(chain.restore_from(&txn, &source));
+    let mut capture = Box::pin(chain.replace_from(&txn, &source));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut capture)
             .await
@@ -348,7 +372,7 @@ async fn late_recovery_failure_preserves_canonical_storage_and_all_evidence() {
         chain.commit(id(2)).await.unwrap();
         let initial_hash = chain.hash(&f.txn(2)).await.unwrap();
         chain
-            .restore_from(&f.txn(3), &f.source(false).await)
+            .replace_from(&f.txn(3), &f.source(false).await)
             .await
             .unwrap();
 
@@ -540,7 +564,7 @@ async fn interrupted_cleanup_requires_reopening_and_preserves_the_frontier() {
         let f = Fixture::new();
         let chain = f.chain(false).await;
         chain
-            .restore_from(&f.txn(2), &f.source(false).await)
+            .replace_from(&f.txn(2), &f.source(false).await)
             .await
             .unwrap();
 
