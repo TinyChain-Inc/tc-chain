@@ -1189,7 +1189,6 @@ dependencies = [
  "bytes",
  "destream",
  "futures",
- "hex",
  "number-general",
  "pathlink",
  "safecast",

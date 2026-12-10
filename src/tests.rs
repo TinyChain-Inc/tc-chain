@@ -3,10 +3,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use freqfs::{Cache, DirLock};
-use tc_collection::btree::{BTreeColumnSchema, StorageConfig};
-use tc_collection::collection::CollectionSchema;
-use tc_collection::table::{Column, TableSchema};
-use tc_collection::{Collection, CopyFrom, PersistentFile, StorageContext};
+use tc_collection::{
+    Collection, CopyFrom, PersistentFile, StorageContext,
+    btree::{BTreeColumnSchema, StorageConfig},
+    collection::CollectionSchema,
+    table::{Column, TableSchema},
+};
 use tc_error::TCResult;
 use tc_ir::{NetworkTime, Public, Scalar, Transact, Transaction, TxnId};
 use tc_state::State;
@@ -375,7 +377,7 @@ async fn count(chain: &SyncChain<Txn>, txn: &Txn) -> u64 {
             .await
             .unwrap();
 
-    let State::Value(Value::Number(number)) = state else {
+    let State::Scalar(Scalar::Value(Value::Number(number))) = state else {
         panic!("invalid count")
     };
 
@@ -1954,7 +1956,9 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                 .await
                 .unwrap();
 
-            assert!(matches!(&before, State::Value(Value::Number(n)) if *n == 0u64.into()));
+            assert!(
+                matches!(&before, State::Scalar(Scalar::Value(Value::Number(n))) if *n == 0u64.into())
+            );
 
             drop(canonical);
             let mut replayed_ids = Vec::new();
@@ -1982,8 +1986,10 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                     .await
                     .unwrap();
 
-                assert!(matches!(&value, State::Value(Value::Number(number))
-                    if *number == expected.into()));
+                assert!(
+                    matches!(&value, State::Scalar(Scalar::Value(Value::Number(number)))
+                    if *number == expected.into())
+                );
             }
 
             let value: State<Txn> = replayed
@@ -1991,7 +1997,9 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                 .await
                 .unwrap();
 
-            assert!(matches!(&value, State::Value(Value::Number(n)) if *n == expected));
+            assert!(
+                matches!(&value, State::Scalar(Scalar::Value(Value::Number(n))) if *n == expected)
+            );
 
             replayed.finalize(&id(3)).await.unwrap();
             let canonical = Collection::<Txn>::load(native(), schema.clone())
@@ -2003,7 +2011,9 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                 .await
                 .unwrap();
 
-            assert!(matches!(&value, State::Value(Value::Number(n)) if *n == expected));
+            assert!(
+                matches!(&value, State::Scalar(Scalar::Value(Value::Number(n))) if *n == expected)
+            );
 
             drop(canonical);
             drop(replayed);
