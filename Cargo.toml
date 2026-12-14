@@ -7,12 +7,12 @@ edition = "2024"
 get-size = "0.1"
 bytes = "1"
 destream = { path = "../deps/destream" }
-destream_json = { path = "../deps/destream_json", default-features = false }
 freqfs = { path = "../deps/freqfs" }
 futures = "0.3"
 pathlink = { path = "../deps/pathlink", features = ["stream"] }
 safecast = "0.2"
 sha2 = "0.10"
+tbon = { path = "../deps/tbon" }
 tc-collection = { path = "../tc-collection" }
 tc-error = { path = "../tc-error" }
 tc-ir = { path = "../tc-ir" }
@@ -23,6 +23,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 txn_lock = { path = "../deps/txn_lock" }
 
 [dev-dependencies]
+destream_json = { path = "../deps/destream_json", default-features = false }
 tc-state = { path = "../tc-state" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }

@@ -1,8 +1,13 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use freqfs::{Cache, DirLock};
+use sha2::{Digest, Sha256};
 use tc_collection::{
     Collection, CopyFrom, PersistentFile, StorageContext,
     btree::{BTreeColumnSchema, StorageConfig},
@@ -517,16 +522,20 @@ fn missing_and_corrupt_committed_blocks_fail_closed() {
         let original = std::fs::read(&path).unwrap();
         let mut changed = original.clone();
         changed[0] ^= 1;
+        let old_payload = br#"["frontier",null]"#;
+        let mut old_file = Sha256::digest(old_payload).to_vec();
+        old_file.extend_from_slice(old_payload);
         for bytes in [
             changed,
+            old_file,
             b"broken".to_vec(),
             original[..original.len() - 1].to_vec(),
         ] {
             // External corruption is inspected through a fresh cache.
-            std::fs::write(&path, bytes).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
             assert!(
-                SyncChain::load::<State<_>, _, _, _, _>(
-                    || f.canonical(true),
+                SyncChain::<Txn>::load::<State<_>, _, _, _, _>(
+                    || async { panic!("reject an invalid frontier before loading the subject") },
                     Fixture::open_log(&f.path),
                     Fixture::open_values(&f.path),
                     64,
@@ -537,6 +546,8 @@ fn missing_and_corrupt_committed_blocks_fail_closed() {
                 .unwrap()
                 .requires_recovery()
             );
+
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
 
         std::fs::remove_file(&path).unwrap();
@@ -1122,6 +1133,12 @@ fn wal_batch_benchmark() {
                 read.elapsed(),
                 retained(&f.path.join("canonical"))
             );
+
+            drop(chain);
+            let reopen = std::time::Instant::now();
+            let chain = f.reopen().await.unwrap();
+            eprintln!("fresh cache reopen and replay={:?}", reopen.elapsed());
+            assert_eq!(count(&chain, &f.txn(34)).await, 32);
         }
     });
 }
@@ -1800,7 +1817,7 @@ async fn check_restoration_recovery(f: &Fixture) {
 fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff() {
     run(|| async {
         use tc_collection::collection::CollectionSchema;
-        use tc_collection::tensor::TensorSchema;
+        use tc_collection::tensor::{AxisRange, TensorSchema};
 
         for (sparse, floating) in [(false, false), (true, false), (false, true), (true, true)] {
             let f = Fixture::new();
@@ -1814,7 +1831,7 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
             };
 
             let schema = CollectionSchema::Tensor(
-                TensorSchema::new(dtype, vec![4].into(), sparse.then_some(0)).unwrap(),
+                TensorSchema::new(dtype, vec![5, 3].into(), sparse.then_some(0)).unwrap(),
             );
 
             let native = || {
@@ -1831,7 +1848,7 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                 .await
                 .unwrap();
 
-            let coordinate = || Value::Tuple(vec![2u64.into()]);
+            let coordinate = || Value::Tuple(vec![2u64.into(), 0u64.into()]);
             chain
                 .put(
                     &f.txn(2),
@@ -1851,7 +1868,7 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
             assert!(!tensor.is_persistent());
             assert!(
                 tensor
-                    .write_value(&f.txn(3), &[0], 99_u64.into())
+                    .write_value(&f.txn(3), &[0, 0], 99_u64.into())
                     .await
                     .is_err()
             );
@@ -1862,12 +1879,20 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                     .unwrap();
 
             assert!(copy.is_persistent());
-            copy.write_value(&f.txn(3), &[2], 99_u64.into())
+            copy.write_value(&f.txn(3), &[2, 0], 99_u64.into())
                 .await
                 .unwrap();
 
-            assert_eq!(copy.read_value(id(3), &[2]).await.unwrap(), 99_u64.into());
-            assert_eq!(tensor.read_value(id(3), &[2]).await.unwrap(), 7_u64.into());
+            assert_eq!(
+                copy.read_value(id(3), &[2, 0]).await.unwrap(),
+                99_u64.into()
+            );
+
+            assert_eq!(
+                tensor.read_value(id(3), &[2, 0]).await.unwrap(),
+                7_u64.into()
+            );
+
             drop(copy);
             let factor = if floating { 0.1f64.into() } else { 2u64.into() };
             let expected = if floating {
@@ -1875,14 +1900,23 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
             } else {
                 14u64.into()
             };
-            let accepted = tensor.mul_scalar(id(3), factor).await.unwrap();
+
+            let source = tensor
+                .clone()
+                .slice(vec![AxisRange::At(2), AxisRange::In(0, 3, 1)].into())
+                .unwrap()
+                .mul_scalar(id(3), factor)
+                .await
+                .unwrap();
+
+            let broadcast = Value::Tuple(vec![Value::Tuple(vec![2u64.into(), 4u64.into()])]);
 
             chain
                 .put(
                     &f.txn(3),
                     &[],
-                    Value::None.into(),
-                    State::from(Collection::Tensor(accepted)),
+                    broadcast.clone().into(),
+                    State::from(Collection::Tensor(source)),
                 )
                 .await
                 .unwrap();
@@ -1918,10 +1952,31 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
 
             let records = read_records(&f.log, id(3)).await.unwrap();
             assert_eq!(records.len(), 3);
-            assert!(
-                matches!(&records[0], crate::MutationRecord::Put(path, key, _)
-                if path.is_empty() && *key == Scalar::default())
-            );
+            let crate::MutationRecord::Put(path, key, value) = &records[0] else {
+                panic!("expected a broadcast assignment");
+            };
+
+            assert!(path.is_empty());
+            assert_eq!(*key, Scalar::from(broadcast));
+            let crate::StoredValue::Collection(capture) = value.as_ref() else {
+                panic!("expected a Tensor capture");
+            };
+
+            {
+                let store = crate::storage::Store::<Txn> {
+                    root: f.log.clone(),
+                    values: f.values.clone(),
+                };
+
+                let Collection::Tensor(captured) =
+                    store.resolve_collection(id(3), capture).await.unwrap()
+                else {
+                    panic!("expected a captured Tensor");
+                };
+
+                assert_eq!(captured.shape(), &[3]);
+                assert_eq!(captured.read_value(id(3), &[0]).await.unwrap(), expected);
+            }
 
             assert!(
                 matches!(&records[1], crate::MutationRecord::Put(path, key, value)
@@ -1980,15 +2035,25 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
 
             assert_eq!(replayed_ids, vec![id(3)]);
             assert_eq!(replayed.hash(&f.txn(5)).await.unwrap(), expected_hash);
-            for (coord, expected) in [(0_u64, 0_u64), (1, 9)] {
+            for (row, expected) in [
+                (0u64, 0u64.into()),
+                (1, 9u64.into()),
+                (2, expected),
+                (3, expected),
+                (4, 0u64.into()),
+            ] {
                 let value: State<Txn> = replayed
-                    .get(&f.txn(5), &[], Value::Tuple(vec![coord.into()]).into())
+                    .get(
+                        &f.txn(5),
+                        &[],
+                        Value::Tuple(vec![row.into(), 0u64.into()]).into(),
+                    )
                     .await
                     .unwrap();
 
                 assert!(
                     matches!(&value, State::Scalar(Scalar::Value(Value::Number(number)))
-                    if *number == expected.into())
+                    if *number == expected)
                 );
             }
 

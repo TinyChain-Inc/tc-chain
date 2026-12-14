@@ -6,10 +6,11 @@ use freqfs::{FileLoad, FileSave};
 use futures::TryStreamExt;
 use get_size::GetSize;
 use pathlink::PathBuf;
+use sha2::{Digest, Sha256};
 use tc_ir::{Scalar, TxnId};
 use tc_value::Value;
 
-use super::{ChainFile, MutationRecord, StoredValue, transaction_name};
+use super::{COMMITTED, ChainFile, MutationRecord, StoredValue, WAL_TBON_V1, transaction_name};
 
 #[test]
 #[ignore = "replay clone measurements; run in release mode with --ignored --nocapture"]
@@ -305,10 +306,11 @@ async fn decoding_preserves_containers_paths_and_payloads() {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join(transaction_name(id));
             let mut file = tokio::fs::File::create(&path).await.unwrap();
-            value.save(&mut file).await.unwrap();
+            let size = value.save(&mut file).await.unwrap();
             drop(file);
             let file = tokio::fs::File::open(&path).await.unwrap();
             let metadata = file.metadata().await.unwrap();
+            assert_eq!(size, metadata.len());
             let decoded = ChainFile::load(&path, file, metadata).await.unwrap();
             assert!(decoded.get_size() <= value.get_size());
             let records = decoded.records(id).unwrap();
@@ -317,6 +319,40 @@ async fn decoding_preserves_containers_paths_and_payloads() {
                 assert!(matches!(record, MutationRecord::Put(path, key, value)
                     if path == &"/a/b/c/d/e/f/g/h/i/j/k".parse::<PathBuf>().unwrap() && *key == Scalar::default() && matches!(value.as_ref(), StoredValue::Scalar(value) if value == &payload)));
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn wal_rejects_trailing_payload_bytes_with_a_valid_checksum() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(COMMITTED);
+    let mut payload = tbon::en::encode(&ChainFile::default())
+        .unwrap()
+        .map_ok(|chunk| chunk.to_vec())
+        .try_concat()
+        .await
+        .unwrap();
+
+    for trailing in [false, true] {
+        if trailing {
+            payload.push(0);
+        }
+
+        let mut bytes = Sha256::digest(&payload).to_vec();
+        bytes.extend_from_slice(&WAL_TBON_V1);
+        bytes.extend_from_slice(&payload);
+        tokio::fs::write(&path, bytes).await.unwrap();
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let metadata = file.metadata().await.unwrap();
+        let result = ChainFile::load(&path, file, metadata).await;
+        if trailing {
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+        } else {
+            assert!(matches!(
+                result.unwrap(),
+                ChainFile::Frontier { finalized: None }
+            ));
         }
     }
 }
@@ -369,7 +405,7 @@ async fn invalid_and_previous_formats_fail_decoding() {
 }
 
 #[tokio::test]
-async fn borrowed_history_encoding_does_not_clone_payloads() {
+async fn borrowed_history_encoding_shares_and_releases_byte_payload() {
     let bytes: Arc<[u8]> = vec![42; 200_000].into();
     let record = MutationRecord::Put(
         "/insert".parse().unwrap(),
@@ -377,18 +413,21 @@ async fn borrowed_history_encoding_does_not_clone_payloads() {
         Box::new(Scalar::from(Value::Bytes(bytes.clone())).into()),
     );
 
-    let stream = destream_json::encode(&record).unwrap();
-    assert_eq!(Arc::strong_count(&bytes), 2);
-    let borrowed = stream
-        .try_fold(Vec::new(), |mut bytes, chunk| async move {
-            bytes.extend_from_slice(&chunk);
-            Ok(bytes)
+    let stream = tbon::en::encode(&record).unwrap();
+    let (borrowed, shares_payload) = stream
+        .try_fold((Vec::new(), false), |(mut encoded, shared), chunk| {
+            let shared = shared || std::ptr::eq(bytes.as_ptr(), chunk.as_ptr());
+            async move {
+                encoded.extend_from_slice(&chunk);
+                Ok((encoded, shared))
+            }
         })
         .await
         .unwrap();
 
+    assert!(shares_payload);
     assert_eq!(Arc::strong_count(&bytes), 2);
-    let owned = destream_json::encode(record)
+    let owned = tbon::en::encode(record)
         .unwrap()
         .try_fold(Vec::new(), |mut bytes, chunk| async move {
             bytes.extend_from_slice(&chunk);
