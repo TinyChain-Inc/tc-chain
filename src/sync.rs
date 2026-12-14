@@ -272,11 +272,6 @@ impl<Txn: StorageContext + 'static, FE: Send + Sync> SyncChain<Txn, FE> {
         self.inner.subject.class()
     }
 
-    /// Return the primary-key width of a Table subject.
-    pub fn key_width(&self) -> Option<usize> {
-        self.inner.subject.key_width()
-    }
-
     /// Inspect the immutable schema of this Chain's subject.
     pub fn schema(&self) -> TCResult<tc_collection::collection::CollectionSchema> {
         self.inner.subject.schema()
