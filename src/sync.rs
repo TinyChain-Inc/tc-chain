@@ -268,6 +268,20 @@ impl<Txn: StorageContext + 'static, FE: ChainFileType> SyncChain<Txn, FE> {
 }
 
 impl<Txn: StorageContext + 'static, FE: Send + Sync> SyncChain<Txn, FE> {
+    pub fn class(&self) -> tc_collection::CollectionType {
+        self.inner.subject.class()
+    }
+
+    /// Return the primary-key width of a Table subject.
+    pub fn key_width(&self) -> Option<usize> {
+        self.inner.subject.key_width()
+    }
+
+    /// Inspect the immutable schema of this Chain's subject.
+    pub fn schema(&self) -> TCResult<tc_collection::collection::CollectionSchema> {
+        self.inner.subject.schema()
+    }
+
     /// Stage an independent capture as this Chain's only write in the transaction.
     pub async fn replace_from(&self, txn: &Txn, source: &Collection<Txn>) -> TCResult<()> {
         let mut task = self.inner.queue.start_if(txn.id(), <[_]>::is_empty).await?;

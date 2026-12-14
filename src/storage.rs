@@ -1,10 +1,12 @@
 //! Typed transaction history and native captures. Encoding stays at the file boundary.
 
-use std::collections::BTreeMap;
-use std::io;
-use std::ops::Bound::{Excluded, Unbounded};
-use std::path::Path;
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    io,
+    ops::Bound::{Excluded, Unbounded},
+    path::Path,
+    sync::Arc,
+};
 
 use destream::{IntoStream, de, en};
 use freqfs::{Dir, DirLock, FileLoad, FileLock, FileSave};
@@ -12,8 +14,9 @@ use futures::TryStreamExt;
 use pathlink::PathBuf;
 use safecast::{AsType, TryCastInto};
 use sha2::{Digest, Sha256};
-use tc_collection::collection::CollectionSchema;
-use tc_collection::{Collection, CollectionState, CopyFrom, StorageContext};
+use tc_collection::{
+    Collection, CollectionState, CopyFrom, StorageContext, collection::CollectionSchema,
+};
 use tc_error::{TCError, TCResult};
 use tc_ir::{Id, Scalar, Sha256Hash, TxnId};
 use tc_value::Value;
@@ -24,6 +27,8 @@ use tokio_util::io::ReaderStream;
 mod decoding_tests;
 
 pub(crate) const COMMITTED: &str = "committed.chain_block";
+
+const WAL_TBON_V1: [u8; 4] = *b"TCW\x01";
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
@@ -442,21 +447,24 @@ impl FileLoad for ChainFile {
         mut file: tokio::fs::File,
         _: std::fs::Metadata,
     ) -> io::Result<Self> {
-        let mut expected = [0; 32];
+        let mut expected = Sha256Hash::default();
+        let mut version = [0; WAL_TBON_V1.len()];
         file.read_exact(&mut expected).await?;
+        file.read_exact(&mut version).await?;
+        if version != WAL_TBON_V1 {
+            return Err(invalid(
+                "unsupported WAL format, expected a TBON Chain root",
+            ));
+        }
+
         let mut hash = Sha256::new();
         let value: Self = {
             let stream = ReaderStream::new(file).inspect_ok(|bytes| hash.update(bytes));
             futures::pin_mut!(stream);
-            let value = destream_json::try_decode((), &mut stream)
-                .await
-                .map_err(invalid)?;
-
-            while stream.try_next().await?.is_some() {}
-            value
+            tbon::de::try_decode((), stream).await.map_err(invalid)?
         };
 
-        if hash.finalize().as_slice() != expected {
+        if hash.finalize() != expected {
             return Err(invalid("WAL file checksum mismatch"));
         }
 
@@ -480,11 +488,13 @@ impl FileLoad for ChainFile {
 impl FileSave for ChainFile {
     async fn save(&self, file: &mut tokio::fs::File) -> io::Result<u64> {
         let mut hash = Sha256::new();
-        let mut stream = destream_json::encode(self).map_err(invalid)?;
-        let mut size = 32_u64;
+        let mut stream = tbon::en::encode(self).map_err(invalid)?;
+        let placeholder = Sha256Hash::default();
+        let mut size = (placeholder.len() + WAL_TBON_V1.len()) as u64;
         {
             let mut writer = tokio::io::BufWriter::new(&mut *file);
-            writer.write_all(&[0; 32]).await?;
+            writer.write_all(&placeholder).await?;
+            writer.write_all(&WAL_TBON_V1).await?;
             while let Some(bytes) = stream.try_next().await.map_err(invalid)? {
                 size = size
                     .checked_add(bytes.len() as u64)
@@ -494,6 +504,7 @@ impl FileSave for ChainFile {
             }
             writer.flush().await?;
         }
+
         file.seek(io::SeekFrom::Start(0)).await?;
         file.write_all(&hash.finalize()).await?;
         Ok(size)

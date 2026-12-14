@@ -197,8 +197,7 @@ The format-neutral `ChainFile` codec stores `("frontier", finalized_cutoff)` in
 `("transaction", original_id, ordered_records)` for PUT/DELETE or
 `("replacement", original_id, capture)` for a whole-collection replacement.
 PUT encodes `("put", path, key, stored_value)`, DELETE encodes
-`("delete", path, key)`. Before upgrading, finalize any retained transactions
-containing the previous `("restore", capture)` mutation record.
+`("delete", path, key)`.
 Stored values are `("scalar", scalar)` or `("collection", capture)`; a capture
 contains `(capture_id, collection_class_path, native_schema, capture_digest)`.
 Null is ordinary scalar data. Native schema conversion belongs to Collection;
@@ -206,9 +205,12 @@ mutation paths use `pathlink::PathBuf`. Unknown tags, malformed fields, and
 incorrect arity fail decoding. SyncChain has no speculative predecessor field;
 BlockChain semantics remain unimplemented.
 
-The cache retains semantic records, not encoded chunks. File codecs select JSON
-and SHA-256 checksum framing at the storage boundary. Checksums protect encoded
-files; they are not semantic collection or BlockChain hashes. Each transaction
+The cache retains semantic records. Each WAL file starts with the SHA-256 digest
+of its TBON payload, then the four-byte format marker `TCW\x01`, then the payload.
+The format applies to the durable frontier as well as transaction records.
+Upgrading a host that has JSON WAL files requires a fresh Chain root. Opening an
+old root fails at frontier validation before loading the subject or replaying
+history. Checksums protect encoded files. Each transaction
 file must fit the delegated per-file admission bound. Total live files are bounded
 by caller-owned transaction admission and timely expiry/finalization. An ordered
 recovery index contains file handles, never a second retained history payload.
