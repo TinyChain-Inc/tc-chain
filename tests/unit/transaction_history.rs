@@ -292,7 +292,7 @@ async fn missing_corrupt_and_misbound_captures_fail_recovery() {
             captured
                 .put(
                     &f.txn(2),
-                    &["insert".parse().unwrap()],
+                    &[],
                     Scalar::default(),
                     State::from(Value::Tuple(vec![1_u64.into()])),
                 )
@@ -429,7 +429,6 @@ async fn late_recovery_failure_preserves_canonical_storage_and_all_evidence() {
         let replayed = std::sync::Mutex::new(Vec::new());
         let replay = Txn {
             root: f.working().await,
-            path: vec![],
             ..f.txn(2)
         };
 
@@ -486,7 +485,6 @@ async fn late_recovery_failure_preserves_canonical_storage_and_all_evidence() {
 
         let replay = Txn {
             root: f.working().await,
-            path: vec![],
             ..f.txn(2)
         };
 
@@ -572,7 +570,9 @@ async fn interrupted_cleanup_requires_reopening_and_preserves_the_frontier() {
             chain.commit(id(2)).await.unwrap();
         }
 
-        let guard = f.values.write().await;
+        // Block removal, but allow capture discovery. Once the writer queues,
+        // the fair directory lock stops admitting new readers.
+        let guard = f.values.read().await;
         let cutoff = id(2);
         let mut cleanup = Box::pin(async {
             if finalize {
@@ -582,11 +582,14 @@ async fn interrupted_cleanup_requires_reopening_and_preserves_the_frontier() {
             }
         });
 
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), &mut cleanup)
-                .await
-                .is_err()
-        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while f.values.try_read().is_ok() {
+                assert!(futures::poll!(&mut cleanup).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cleanup reached capture removal");
 
         assert_eq!(
             log_file(&f.log)

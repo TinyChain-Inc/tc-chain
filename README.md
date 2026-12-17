@@ -63,8 +63,7 @@ See the
 Automatic Service/Cluster resynchronization remains unimplemented.
 
 Each transaction file must fit delegated cache admission. The caller bounds live
-transactions and advances finalization. Recreate development fixtures from earlier
-WAL and native layouts; there is no migration or compatibility reader.
+transactions and advances finalization.
 
 ## Development
 

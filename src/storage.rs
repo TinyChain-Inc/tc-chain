@@ -28,8 +28,6 @@ mod decoding_tests;
 
 pub(crate) const COMMITTED: &str = "committed.chain_block";
 
-const WAL_TBON_V1: [u8; 4] = *b"TCW\x01";
-
 fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
@@ -357,7 +355,7 @@ impl de::FromStream for ChainFile {
                         id: required(&mut seq).await?,
                         capture: Arc::new(required(&mut seq).await?),
                     },
-                    _ => return Err(de::Error::custom("unsupported Chain file format")),
+                    _ => return Err(de::Error::custom("unknown Chain record kind")),
                 };
 
                 end(&mut seq).await?;
@@ -448,14 +446,7 @@ impl FileLoad for ChainFile {
         _: std::fs::Metadata,
     ) -> io::Result<Self> {
         let mut expected = Sha256Hash::default();
-        let mut version = [0; WAL_TBON_V1.len()];
         file.read_exact(&mut expected).await?;
-        file.read_exact(&mut version).await?;
-        if version != WAL_TBON_V1 {
-            return Err(invalid(
-                "unsupported WAL format, expected a TBON Chain root",
-            ));
-        }
 
         let mut hash = Sha256::new();
         let value: Self = {
@@ -490,11 +481,10 @@ impl FileSave for ChainFile {
         let mut hash = Sha256::new();
         let mut stream = tbon::en::encode(self).map_err(invalid)?;
         let placeholder = Sha256Hash::default();
-        let mut size = (placeholder.len() + WAL_TBON_V1.len()) as u64;
+        let mut size = placeholder.len() as u64;
         {
             let mut writer = tokio::io::BufWriter::new(&mut *file);
             writer.write_all(&placeholder).await?;
-            writer.write_all(&WAL_TBON_V1).await?;
             while let Some(bytes) = stream.try_next().await.map_err(invalid)? {
                 size = size
                     .checked_add(bytes.len() as u64)

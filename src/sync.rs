@@ -13,7 +13,7 @@ use crate::storage::{self, CapturedCollection, ChainFile, ChainFileType, Mutatio
 
 enum PendingWrite {
     Mutation(MutationRecord),
-    Replacement(Arc<CapturedCollection>),
+    Replacement(CapturedCollection),
 }
 
 impl GetSize for PendingWrite {
@@ -25,24 +25,27 @@ impl GetSize for PendingWrite {
     }
 }
 
-fn transaction_file(id: TxnId, writes: Vec<PendingWrite>) -> Option<ChainFile> {
-    match writes.as_slice() {
-        [] => None,
-        [PendingWrite::Replacement(capture)] => Some(ChainFile::Replacement {
+fn transaction_file(id: TxnId, mut writes: Vec<PendingWrite>) -> Option<ChainFile> {
+    if matches!(writes.first()?, PendingWrite::Replacement(_)) {
+        let Some(PendingWrite::Replacement(capture)) = writes.pop() else {
+            unreachable!("exclusive replacement admission");
+        };
+
+        return Some(ChainFile::Replacement {
             id,
-            capture: Arc::clone(capture),
-        }),
-        _ => {
-            let records = writes.into_iter().map(|write| match write {
-                PendingWrite::Mutation(record) => record,
-                PendingWrite::Replacement(_) => unreachable!("exclusive replacement admission"),
-            });
-            Some(ChainFile::Transaction {
-                id,
-                records: Arc::new(records.collect()),
-            })
-        }
+            capture: Arc::new(capture),
+        });
     }
+
+    let records = writes.into_iter().map(|write| match write {
+        PendingWrite::Mutation(record) => record,
+        PendingWrite::Replacement(_) => unreachable!("exclusive replacement admission"),
+    });
+
+    Some(ChainFile::Transaction {
+        id,
+        records: Arc::new(records.collect()),
+    })
 }
 
 fn pending(capacity: usize) -> TCResult<TaskQueue<TxnId, PendingWrite>> {
@@ -283,7 +286,7 @@ impl<Txn: StorageContext + 'static, FE: Send + Sync> SyncChain<Txn, FE> {
         let (reference, captured) = self.inner.store.capture_collection(txn, source).await?;
 
         task.record_bounded(
-            PendingWrite::Replacement(Arc::new(reference)),
+            PendingWrite::Replacement(reference),
             self.inner.record_capacity,
         )?;
 

@@ -139,7 +139,9 @@ Admission reserves queue capacity and marks the transaction `Running` before any
 capture allocation. Its short lifecycle exclusion ends before source evaluation,
 so capture may await earlier collection decisions without blocking them. Within
 one transaction, another unfinished task is rejected. Recording occurs exactly once before the
-selected mutation executes. Completion restores `Active`; unfinished drop marks
+selected mutation executes. When the owner supplies a completion callback,
+it receives the accepted mutation after local success and runs inside that
+same task. Completion restores `Active`. Errors and unfinished drops mark
 `Failed`. Chain adds no mirrored execution status or detached work.
 
 Commit synchronizes the transaction's captures, durably publishes its immutable
@@ -205,14 +207,11 @@ mutation paths use `pathlink::PathBuf`. Unknown tags, malformed fields, and
 incorrect arity fail decoding. SyncChain has no speculative predecessor field;
 BlockChain semantics remain unimplemented.
 
-The cache retains semantic records. Each WAL file starts with the SHA-256 digest
-of its TBON payload, then the four-byte format marker `TCW\x01`, then the payload.
-The format applies to the durable frontier as well as transaction records.
-Upgrading a host that has JSON WAL files requires a fresh Chain root. Opening an
-old root fails at frontier validation before loading the subject or replaying
-history. Checksums protect encoded files. Each transaction
-file must fit the delegated per-file admission bound. Total live files are bounded
-by caller-owned transaction admission and timely expiry/finalization. An ordered
+The cache retains semantic records. Each WAL file contains the SHA-256 digest
+followed by its TBON payload. Loading checks the digest and validates the
+record kind and identity against the filename. Each transaction file must fit
+the delegated per-file admission bound. Caller-owned transaction admission
+and timely expiry and finalization bound the number of live files. An ordered
 recovery index contains file handles, never a second retained history payload.
 Cutoff finalization prepares only covered transaction identities, without sorting
 or retaining handles for later history. Recovery and finalization share native
@@ -309,9 +308,11 @@ out-of-process changes. Restart fixtures are not physical power-loss validation.
 History resolution strictly loads native captures and verifies their integrity
 digests; it never evaluates scalar references through routing or the network.
 Capture delegates independent native construction to Collection's `CopyFrom`
-implementation. Earlier unpublished
-layouts are rejected; development fixtures must be recreated. There is no
-compatibility reader or migration.
+implementation.
+
+The SyncChain WAL supports restart of its own root. To populate a fresh
+replica, the caller supplies a consistent logical snapshot through transactional
+replacement. The destination creates its own recovery records.
 
 Native collection ordering refines complete collation ties without changing
 range equivalence. Strict capture loading rejects noncanonical native tie order;

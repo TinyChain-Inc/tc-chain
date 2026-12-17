@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use tc_ir::{Scalar, TxnId};
 use tc_value::Value;
 
-use super::{COMMITTED, ChainFile, MutationRecord, StoredValue, WAL_TBON_V1, transaction_name};
+use super::{COMMITTED, ChainFile, MutationRecord, StoredValue, transaction_name};
 
 #[test]
 #[ignore = "replay clone measurements; run in release mode with --ignored --nocapture"]
@@ -20,7 +20,7 @@ fn replay_record_clone_benchmark() {
             let records: Vec<_> = (0..count)
                 .map(|_| {
                     MutationRecord::Put(
-                        "/insert".parse().unwrap(),
+                        PathBuf::new(),
                         Scalar::default(),
                         Box::new(Scalar::from(Value::String("x".repeat(payload_bytes))).into()),
                     )
@@ -340,7 +340,6 @@ async fn wal_rejects_trailing_payload_bytes_with_a_valid_checksum() {
         }
 
         let mut bytes = Sha256::digest(&payload).to_vec();
-        bytes.extend_from_slice(&WAL_TBON_V1);
         bytes.extend_from_slice(&payload);
         tokio::fs::write(&path, bytes).await.unwrap();
         let file = tokio::fs::File::open(&path).await.unwrap();
@@ -358,7 +357,7 @@ async fn wal_rejects_trailing_payload_bytes_with_a_valid_checksum() {
 }
 
 #[tokio::test]
-async fn invalid_and_previous_formats_fail_decoding() {
+async fn malformed_chain_records_fail_decoding() {
     for input in [
         "",
         "[",
@@ -408,7 +407,7 @@ async fn invalid_and_previous_formats_fail_decoding() {
 async fn borrowed_history_encoding_shares_and_releases_byte_payload() {
     let bytes: Arc<[u8]> = vec![42; 200_000].into();
     let record = MutationRecord::Put(
-        "/insert".parse().unwrap(),
+        PathBuf::new(),
         Scalar::default(),
         Box::new(Scalar::from(Value::Bytes(bytes.clone())).into()),
     );

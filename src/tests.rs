@@ -7,7 +7,6 @@ use std::{
 };
 
 use freqfs::{Cache, DirLock};
-use sha2::{Digest, Sha256};
 use tc_collection::{
     Collection, CopyFrom, PersistentFile, StorageContext,
     btree::{BTreeColumnSchema, StorageConfig},
@@ -39,8 +38,6 @@ fn run<F: std::future::Future<Output = ()> + Send + 'static>(make: fn() -> F) {
 struct Txn {
     id: TxnId,
     root: DirLock<PersistentFile>,
-    path: Vec<String>,
-    next: Arc<AtomicUsize>,
 }
 
 impl Transaction for Txn {
@@ -52,26 +49,8 @@ impl Transaction for Txn {
 impl StorageContext for Txn {
     type File = PersistentFile;
 
-    async fn context(&self) -> TCResult<DirLock<PersistentFile>> {
-        let mut dir = self.root.clone();
-        for name in &self.path {
-            let next = dir.write().await.get_or_create_dir(name.clone())?;
-            dir = next;
-        }
-        Ok(dir)
-    }
-
-    fn subcontext(&self, name: impl Into<String>) -> Self {
-        let mut txn = self.clone();
-        txn.path.push(name.into());
-        txn
-    }
-
-    fn subcontext_unique(&self) -> Self {
-        self.subcontext(format!(
-            "allocation-{}",
-            self.next.fetch_add(1, Ordering::Relaxed)
-        ))
+    async fn create_dir(&self) -> TCResult<DirLock<Self::File>> {
+        Ok(self.root.write().await.create_dir_unique()?.1)
     }
 }
 
@@ -189,12 +168,7 @@ impl Fixture {
         Self {
             _temp: temp,
             path,
-            txn: Txn {
-                id: id(1),
-                root,
-                path: vec![],
-                next: Arc::new(AtomicUsize::new(0)),
-            },
+            txn: Txn { id: id(1), root },
             log,
             values,
             table: AtomicBool::new(false),
@@ -220,7 +194,7 @@ impl Fixture {
     }
 
     async fn working(&self) -> DirLock<PersistentFile> {
-        self.txn.subcontext_unique().context().await.unwrap()
+        self.txn.create_dir().await.unwrap()
     }
 
     async fn source(&self, table: bool) -> Collection<Txn> {
@@ -306,19 +280,17 @@ impl Fixture {
 }
 
 async fn insert(chain: &SyncChain<Txn>, txn: &Txn, table: bool, n: u64) -> TCResult<()> {
-    let key = if table {
-        Value::Tuple(vec![Value::from(n)])
+    let row = if table {
+        Value::Tuple(vec![
+            Value::Tuple(vec![Value::from(n)]),
+            Value::Tuple(vec![Value::from(n)]),
+        ])
     } else {
-        Value::None
+        Value::from(n)
     };
 
     chain
-        .put(
-            txn,
-            &["insert".parse().unwrap()],
-            key.into(),
-            State::from(Value::Tuple(vec![Value::from(n)])),
-        )
+        .put(txn, &[], Scalar::default(), State::from(row))
         .await
 }
 
@@ -407,7 +379,7 @@ fn delegated_queue_admits_before_capture_and_recovery_ignores_pending_capacity()
         let error = chain
             .put(
                 &f.txn(2),
-                &["insert".parse().unwrap()],
+                &[],
                 Value::None.into(),
                 State::from(f.source(false).await),
             )
@@ -522,12 +494,8 @@ fn missing_and_corrupt_committed_blocks_fail_closed() {
         let original = std::fs::read(&path).unwrap();
         let mut changed = original.clone();
         changed[0] ^= 1;
-        let old_payload = br#"["frontier",null]"#;
-        let mut old_file = Sha256::digest(old_payload).to_vec();
-        old_file.extend_from_slice(old_payload);
         for bytes in [
             changed,
-            old_file,
             b"broken".to_vec(),
             original[..original.len() - 1].to_vec(),
         ] {
@@ -552,11 +520,7 @@ fn missing_and_corrupt_committed_blocks_fail_closed() {
 
         std::fs::remove_file(&path).unwrap();
         assert!(f.reopen().await.is_err());
-        std::fs::write(f.path.join("log/index.json"), original).unwrap();
-        assert!(
-            f.reopen().await.is_err(),
-            "old layouts are never recreated or migrated"
-        );
+        assert!(!path.exists());
     });
 }
 
@@ -570,7 +534,7 @@ fn recovery_rejects_replacement_transaction_ids() {
             &f.log,
             id(2),
             vec![crate::MutationRecord::Put(
-                "/insert".parse().unwrap(),
+                pathlink::PathBuf::new(),
                 Value::None.into(),
                 Box::new(Scalar::from(Value::Tuple(vec![Value::from(1_u64)])).into()),
             )],
@@ -753,11 +717,39 @@ fn same_transaction_keeps_replay_order_and_cancellation_preserves_failure() {
             let f = Fixture::new();
             let chain = f.chain(false).await;
             let txn = f.txn(2);
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let handler = chain
+                .route_with::<State<Txn>, _, _>(&[], |_, _, value| async move {
+                    assert!(value.is_some());
+                    started.send(()).unwrap();
+                    futures::future::pending().await
+                })
+                .unwrap();
+
+            let mut write =
+                handler.put().unwrap()(&txn, Scalar::default(), State::from(Value::from(1_u64)));
+
+            tokio::select! {
+                result = &mut write => panic!("write completed before delivery: {result:?}"),
+                result = ready => result.unwrap(),
+            }
+
+            let overlap = insert(&chain, &txn, false, 2).await.unwrap_err();
+            assert_eq!(overlap.code(), tc_error::ErrorKind::Conflict);
+            drop(write);
+            assert!(chain.commit(txn.id()).await.is_err());
+            chain.rollback(&txn.id()).await.unwrap();
+            assert_eq!(count(&chain, &f.txn(3)).await, 0);
+        }
+
+        {
+            let f = Fixture::new();
+            let chain = f.chain(false).await;
+            let txn = f.txn(2);
             let value = State::from(f.source(false).await);
             let guard = f.values.write().await;
 
-            let path = ["insert".parse().unwrap()];
-            let mut first = Box::pin(chain.put(&txn, &path, Value::None.into(), value));
+            let mut first = Box::pin(chain.put(&txn, &[], Value::None.into(), value));
             assert!(futures::poll!(&mut first).is_pending());
             assert!(insert(&chain, &txn, false, 2).await.is_err());
             assert!(chain.commit(txn.id()).await.is_err());
@@ -931,7 +923,7 @@ fn tied_native_keys_replay_and_finalize_without_changing_identity() {
                 chain
                     .put(
                         &txn,
-                        &["insert".parse().unwrap()],
+                        &[],
                         if table {
                             Value::Tuple(vec![key.clone()]).into()
                         } else {
@@ -1229,8 +1221,6 @@ fn native_commits_survive_workspace_removal_and_reopening() {
                         let txn = Txn {
                             id: original,
                             root: root.clone(),
-                            path: vec![],
-                            next: Arc::new(AtomicUsize::new(0)),
                         };
 
                         async move { Ok(txn) }
@@ -1416,10 +1406,12 @@ fn collection_views_are_not_persistent_subjects() {
             unreachable!()
         };
 
-        *view = view.slice(
-            (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
-            true,
-        );
+        *view = view
+            .slice(
+                (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
+                true,
+            )
+            .unwrap();
 
         assert!(
             SyncChain::create(
@@ -1473,7 +1465,7 @@ async fn check_selected_collection_views(f: &Fixture, chain: &SyncChain<Txn>, ta
     let records = read_records(&f.log, id(2)).await.unwrap();
     assert_eq!(records.len(), 2);
     assert!(records.iter().all(|record| matches!(record,
-        crate::MutationRecord::Put(path, _, _) if path[..] == ["insert"]
+        crate::MutationRecord::Put(path, _, _) if path.is_empty()
     )));
 
     {
@@ -1483,10 +1475,11 @@ async fn check_selected_collection_views(f: &Fixture, chain: &SyncChain<Txn>, ta
         };
 
         let selected = if table {
-            Scalar::Value(Value::Tuple(vec![Value::Tuple(vec![
-                Value::from("key"),
-                Value::from(2_u64),
-            ])]))
+            Scalar::Map(
+                [("key".parse().unwrap(), 2_u64.into())]
+                    .into_iter()
+                    .collect(),
+            )
         } else {
             Scalar::Map(
                 [("start".parse().unwrap(), Scalar::from(2_u64))]
@@ -1508,7 +1501,7 @@ async fn check_selected_collection_views(f: &Fixture, chain: &SyncChain<Txn>, ta
             assert!(
                 view.put(
                     &f.txn(3),
-                    &["insert".parse().unwrap()],
+                    &[],
                     if table {
                         Value::Tuple(vec![7_u64.into()])
                     } else {
@@ -1541,7 +1534,7 @@ async fn check_selected_collection_views(f: &Fixture, chain: &SyncChain<Txn>, ta
         assert!(copy.is_persistent());
         copy.put(
             &f.txn(3),
-            &["insert".parse().unwrap()],
+            &[],
             if table {
                 Value::Tuple(vec![7_u64.into()])
             } else {
@@ -1568,17 +1561,24 @@ async fn write_selected_collection_history(
     table: bool,
 ) -> tc_ir::Sha256Hash {
     insert(chain, &f.txn(3), table, 3).await.unwrap();
-    let selected = Value::Tuple(vec![Value::Tuple(vec![
-        Value::from("key"),
-        Value::from(2_u64),
-    ])]);
+    let endpoint = Scalar::from(Value::Tuple(vec!["in".into(), 2_u64.into()]));
+    let range = Scalar::Map(
+        [
+            ("start".parse().unwrap(), endpoint.clone()),
+            ("end".parse().unwrap(), endpoint),
+        ]
+        .into_iter()
+        .collect(),
+    );
+
+    let selected = Scalar::Map([("key".parse().unwrap(), range)].into_iter().collect());
 
     if table {
         chain
             .put(
                 &f.txn(3),
                 &[],
-                selected.clone().into(),
+                selected.clone(),
                 State::from(Scalar::Map(
                     [("value".parse().unwrap(), Scalar::from(22_u64))]
                         .into_iter()
@@ -1594,11 +1594,14 @@ async fn write_selected_collection_history(
         &f.txn(3),
         &[],
         if table {
-            Value::Tuple(vec![Value::Tuple(vec![Value::from("key"), 1_u64.into()])])
+            Scalar::Map(
+                [("key".parse().unwrap(), 1_u64.into())]
+                    .into_iter()
+                    .collect(),
+            )
         } else {
-            Value::Tuple(vec![1_u64.into()])
-        }
-        .into(),
+            Value::Tuple(vec![1_u64.into()]).into()
+        },
     )
     .await
     .unwrap();
@@ -1611,7 +1614,7 @@ async fn write_selected_collection_history(
     if table {
         assert!(
             matches!(&records[1], crate::MutationRecord::Put(path, key, _)
-            if path.is_empty() && *key == Scalar::from(selected))
+            if path.is_empty() && *key == selected)
         );
     }
 
@@ -1666,7 +1669,7 @@ async fn replay_selected_collection_history(f: &Fixture) -> SyncChain<Txn> {
         64,
         |original| {
             replayed_ids.push(original);
-            let mut txn = f.txn(2).subcontext_unique();
+            let mut txn = f.txn(2);
             txn.id = original;
             async move { Ok(txn) }
         },
@@ -1728,7 +1731,7 @@ async fn stage_restoration(f: &Fixture, chain: &SyncChain<Txn>, table: bool) -> 
         snapshot
             .put(
                 &f.txn(3),
-                &["insert".parse().unwrap()],
+                &[],
                 if table {
                     Value::Tuple(vec![Value::from(key)])
                 } else {
@@ -2025,7 +2028,7 @@ fn tensor_values_replay_with_original_transaction_ids_and_materialize_at_cutoff(
                 |original| {
                     assert!(original == id(2) || original == id(3));
                     replayed_ids.push(original);
-                    let mut txn = f.txn(2).subcontext_unique();
+                    let mut txn = f.txn(2);
                     txn.id = original;
                     async move { Ok(txn) }
                 },
